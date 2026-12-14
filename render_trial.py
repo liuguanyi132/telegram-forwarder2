@@ -1,8 +1,9 @@
-"""Render free Web Service. Telegram monitoring dry run: cannot forward."""
+"""Render free Web Service. Telegram monitoring dry run; no group-forwarding path."""
 import asyncio
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
+from hashlib import sha256
 import os
 import re
 from threading import Event, Thread
@@ -10,6 +11,9 @@ from urllib.parse import urlsplit
 
 LOG = logging.getLogger("telegram-trial")
 READY = Event()
+
+
+TEST_NOTE = "这是一条 Render 试跑测试消息，只发到了你的 Telegram 收藏夹。群消息仍然不会自动转发。"
 
 
 class SetupError(Exception):
@@ -85,6 +89,33 @@ async def resolve_senders(client, source, chat_id, refs):
     return found
 
 
+def test_ticket(raw, now):
+    if not re.fullmatch(r"[0-9]{10}:[0-9a-f]{24}", raw):
+        return None
+    if not 0 <= now - int(raw.split(":", 1)[0]) <= 360:
+        return None
+    return raw
+
+
+async def send_one_saved_test(client, ticket):
+    from telethon import functions, types
+    digest = sha256(ticket.encode("ascii")).digest()
+    marker = "RTEST" + digest.hex()[:12]
+    note = f"{TEST_NOTE}\n测试编号：{marker}"
+    random_id = int.from_bytes(digest[8:16], "big", signed=True) or 1
+    try:
+        prior = await client.get_messages("me", search=marker, limit=8)
+        if any(getattr(m, "raw_text", None) == note for m in prior):
+            LOG.info("收藏夹单条测试已确认存在：%s；未重复发送。", marker)
+            return
+        await client(functions.messages.SendMessageRequest(
+            peer=types.InputPeerSelf(), message=note, random_id=random_id))
+        LOG.info("Telegram 已确认发送一条收藏夹测试：%s。", marker)
+    except Exception as error:
+        # Do not retry a send with a new random_id after an uncertain result.
+        LOG.warning("收藏夹单条测试未确认（%s）。", type(error).__name__)
+
+
 async def watch(client, events, chat_id, user_ids, refs=()):
     READY.clear()
     try:
@@ -120,7 +151,10 @@ async def watch(client, events, chat_id, user_ids, refs=()):
 
         client.add_event_handler(handle, events.NewMessage(chats=source.input_entity))
         READY.set()
-        LOG.info("已连接 Telegram 并开始试跑；未启用消息发送。")
+        LOG.info("已连接 Telegram 并开始试跑；未启用群消息转发。")
+        ticket = test_ticket(os.environ.pop("SAVED_TEST_ONCE", ""), datetime.now(timezone.utc).timestamp())
+        if ticket:
+            await send_one_saved_test(client, ticket)
         await client.run_until_disconnected()
     finally:
         READY.clear()
