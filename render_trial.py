@@ -16,19 +16,35 @@ class SetupError(Exception):
     pass
 
 
+def reference_ids(values):
+    raw = values.get("SOURCE_MESSAGE_IDS", "").strip()
+    if not raw:
+        return ()
+    try:
+        refs = tuple(dict.fromkeys(int(item) for item in raw.split(",")))
+        if not refs or len(refs) > 8 or any(not 0 < i <= 2147483647 for i in refs):
+            raise ValueError
+    except ValueError:
+        raise SetupError("所选消息编号格式无效。") from None
+    return refs
+
+
 def settings(values):
     try:
         api_id = int(values["TG_API_ID"])
         api_hash = values["TG_API_HASH"].strip()
         session = values["TG_SESSION"].strip()
         chat_id = int(values["SOURCE_CHAT_ID"])
-        user_ids = {int(value) for value in values["SOURCE_USER_IDS"].split(",")}
+        users_raw = values.get("SOURCE_USER_IDS", "").strip()
+        user_ids = {int(value) for value in users_raw.split(",")} if users_raw else set()
+        refs = reference_ids(values)
         if api_id <= 0 or not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
             raise ValueError
-        if not session or chat_id >= 0 or min(user_ids) <= 0:
+        if (not session or chat_id >= 0 or (bool(user_ids) == bool(refs))
+                or any(i <= 0 for i in user_ids)):
             raise ValueError
     except (KeyError, ValueError):
-        raise SetupError("请检查 TG_API_ID、TG_API_HASH、TG_SESSION、SOURCE_CHAT_ID 和 SOURCE_USER_IDS。") from None
+        raise SetupError("请检查 TG_API_ID、TG_API_HASH、TG_SESSION、SOURCE_CHAT_ID 以及 SOURCE_USER_IDS 或 SOURCE_MESSAGE_IDS（只填一项）。") from None
     return api_id, api_hash, session, chat_id, user_ids
 
 
@@ -52,7 +68,24 @@ def match(event, chat_id, user_ids, started):
                 and not any(getattr(media, key, None) for key in ("ttl_seconds", "view_once")))
 
 
-async def watch(client, events, chat_id, user_ids):
+async def resolve_senders(client, source, chat_id, refs):
+    """Use only user-selected messages, only for their sender metadata."""
+    found = set()
+    for ref in refs:
+        msg = await client.get_messages(source.input_entity, ids=ref)
+        if (not msg or msg.id != ref or msg.chat_id != chat_id
+                or not getattr(msg, "sender_id", None) or msg.sender_id <= 0
+                or getattr(msg, "noforwards", False) or getattr(msg, "ttl_period", None)
+                or getattr(msg, "action", None)):
+            raise SetupError("找不到可用的指定消息；它可能被删除、受保护，或由匿名身份发出。")
+        sender = await msg.get_sender()
+        if not sender or sender.id != msg.sender_id or getattr(sender, "bot", False):
+            raise SetupError("指定消息没有可识别的个人发言者。")
+        found.add(sender.id)
+    return found
+
+
+async def watch(client, events, chat_id, user_ids, refs=()):
     READY.clear()
     try:
         await client.connect()
@@ -68,6 +101,9 @@ async def watch(client, events, chat_id, user_ids):
                 break
         if not source or not source.is_group or not allowed_chat(source.entity):
             raise SetupError("找不到指定私人群，或群禁止转发、启用了内容保护。")
+        if refs:
+            user_ids = await resolve_senders(client, source, chat_id, refs)
+            LOG.info("已从指定消息确认 %d 位个人发言者。", len(user_ids))
         started = int(datetime.now(timezone.utc).timestamp()) + 1
 
         async def handle(event):
@@ -95,6 +131,7 @@ async def watch(client, events, chat_id, user_ids):
 async def telegram_worker():
     try:
         api_id, api_hash, raw, chat_id, user_ids = settings(os.environ)
+        refs = reference_ids(os.environ)
         from telethon import TelegramClient, events
         from telethon.sessions import StringSession
         # Validate once. Never log raw credentials or full Telegram exceptions.
@@ -111,7 +148,7 @@ async def telegram_worker():
                                 sequential_updates=True, flood_sleep_threshold=0,
                                 connection_retries=2)
         try:
-            await watch(client, events, chat_id, user_ids)
+            await watch(client, events, chat_id, user_ids, refs)
         except SetupError as error:
             LOG.error("%s", error)
             return
