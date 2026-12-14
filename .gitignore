@@ -1,0 +1,7 @@
+.env
+.env.*
+*.secret
+*.session*
+__pycache__/
+.venv/
+.state/

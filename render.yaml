@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: telegram-personal-trial
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python render_trial.py
+    healthCheckPath: /healthz
+    autoDeployTrigger: 'off'

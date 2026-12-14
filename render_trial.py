@@ -1,0 +1,169 @@
+"""Render free Web Service. Telegram monitoring dry run: cannot forward."""
+import asyncio
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import logging
+import os
+import re
+from threading import Event, Thread
+from urllib.parse import urlsplit
+
+LOG = logging.getLogger("telegram-trial")
+READY = Event()
+
+
+class SetupError(Exception):
+    pass
+
+
+def settings(values):
+    try:
+        api_id = int(values["TG_API_ID"])
+        api_hash = values["TG_API_HASH"].strip()
+        session = values["TG_SESSION"].strip()
+        chat_id = int(values["SOURCE_CHAT_ID"])
+        user_ids = {int(value) for value in values["SOURCE_USER_IDS"].split(",")}
+        if api_id <= 0 or not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
+            raise ValueError
+        if not session or chat_id >= 0 or min(user_ids) <= 0:
+            raise ValueError
+    except (KeyError, ValueError):
+        raise SetupError("请检查 TG_API_ID、TG_API_HASH、TG_SESSION、SOURCE_CHAT_ID 和 SOURCE_USER_IDS。") from None
+    return api_id, api_hash, session, chat_id, user_ids
+
+
+def allowed_chat(chat):
+    return bool(
+        chat and not any(getattr(chat, key, None) for key in
+                         ("username", "left", "kicked", "deactivated", "noforwards", "ttl_period"))
+        and not any(getattr(item, "active", False)
+                    for item in (getattr(chat, "usernames", None) or []))
+    )
+
+
+def match(event, chat_id, user_ids, started):
+    message = event.message
+    media = getattr(message, "media", None)
+    return bool(event.is_group and event.chat_id == chat_id
+                and event.sender_id in user_ids and message.date
+                and message.date.timestamp() >= started
+                and not any(getattr(message, key, None)
+                            for key in ("noforwards", "ttl_period", "action"))
+                and not any(getattr(media, key, None) for key in ("ttl_seconds", "view_once")))
+
+
+async def watch(client, events, chat_id, user_ids):
+    READY.clear()
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise SetupError("Telegram 登录无效。请在自己的终端重新生成专用会话。")
+        me = await client.get_me()
+        if not me or me.bot:
+            raise SetupError("需要个人 Telegram 账号。")
+        source = None
+        async for dialog in client.iter_dialogs(ignore_migrated=True):
+            if dialog.id == chat_id:
+                source = dialog
+                break
+        if not source or not source.is_group or not allowed_chat(source.entity):
+            raise SetupError("找不到指定私人群，或群禁止转发、启用了内容保护。")
+        started = int(datetime.now(timezone.utc).timestamp()) + 1
+
+        async def handle(event):
+            if not match(event, chat_id, user_ids, started):
+                return
+            try:
+                if not allowed_chat(await event.get_chat()):
+                    return
+                sender = await event.get_sender()
+                if sender and sender.id == event.sender_id and not getattr(sender, "bot", False):
+                    LOG.info("指定群友的新消息命中。仅试跑，没有发送。")
+            except Exception as error:
+                LOG.warning("检查单条消息失败（%s）。", type(error).__name__)
+
+        client.add_event_handler(handle, events.NewMessage(chats=source.input_entity))
+        READY.set()
+        LOG.info("已连接 Telegram 并开始试跑；未启用消息发送。")
+        await client.run_until_disconnected()
+    finally:
+        READY.clear()
+        if client.is_connected():
+            await client.disconnect()
+
+
+async def telegram_worker():
+    try:
+        api_id, api_hash, raw, chat_id, user_ids = settings(os.environ)
+        from telethon import TelegramClient, events
+        from telethon.sessions import StringSession
+        # Validate once. Never log raw credentials or full Telegram exceptions.
+        StringSession(raw)
+    except SetupError as error:
+        LOG.info("Telegram 尚未就绪：%s", error)
+        return
+    except Exception as error:
+        LOG.error("载入会话失败（%s）。", type(error).__name__)
+        return
+    delay = 10
+    while True:
+        client = TelegramClient(StringSession(raw), api_id, api_hash, catch_up=False,
+                                sequential_updates=True, flood_sleep_threshold=0,
+                                connection_retries=2)
+        try:
+            await watch(client, events, chat_id, user_ids)
+        except SetupError as error:
+            LOG.error("%s", error)
+            return
+        except Exception as error:
+            name = type(error).__name__
+            LOG.warning("Telegram 连接中断（%s）。", name)
+            if name in {"AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "SessionRevokedError"}:
+                LOG.warning("请重新生成一份专用会话；不要在两台机器同时使用同一份会话。")
+                return
+            delay = max(delay, getattr(error, "seconds", 0))
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 120)
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def status_payload(self):
+        path = urlsplit(self.path).path
+        if path in ("/", "/healthz"):
+            return 200, b"web ok\n"
+        if path == "/readyz":
+            return (200, b"trial ready\n") if READY.is_set() else (503, b"trial not ready\n")
+        return 404, b"not found\n"
+
+    def send_status(self, include_body):
+        code, body = self.status_payload()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if include_body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self.send_status(True)
+
+    def do_HEAD(self):
+        self.send_status(False)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("telethon").setLevel(logging.CRITICAL)
+    port = int(os.environ.get("PORT", "10000"))
+    with ThreadingHTTPServer(("0.0.0.0", port), HealthHandler) as server:
+        Thread(target=lambda: asyncio.run(telegram_worker()), daemon=True).start()
+        LOG.info("HTTP 已启动；使用 /readyz 检查试跑是否连接 Telegram。")
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
