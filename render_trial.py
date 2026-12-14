@@ -8,6 +8,7 @@ import os
 import re
 from threading import Event, Thread
 from urllib.parse import urlsplit
+from feishu_test import FEISHU_TEST_PATH, handle_feishu_test
 
 LOG = logging.getLogger("telegram-trial")
 READY = Event()
@@ -224,6 +225,18 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         self.send_status(False)
+
+    def do_POST(self):
+        if self.path != FEISHU_TEST_PATH or self.headers.get("Content-Length", "0") != "0":
+            self.send_error(404)
+            return
+        status, body = handle_feishu_test(self.headers.get("Authorization", ""))
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def main():
