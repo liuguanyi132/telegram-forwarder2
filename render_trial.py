@@ -1,4 +1,4 @@
-"""Render free Web Service. Telegram monitoring dry run; no group-forwarding path."""
+"""Render free Web Service. Telegram monitoring with an explicit scoped Feishu text delivery option."""
 import asyncio
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +9,7 @@ import re
 from threading import Event, Thread
 from urllib.parse import urlsplit
 from feishu_test import FEISHU_TEST_PATH, handle_feishu_test
+from feishu_live import Relay, ScopeError
 
 LOG = logging.getLogger("telegram-trial")
 READY = Event()
@@ -136,6 +137,10 @@ async def watch(client, events, chat_id, user_ids, refs=()):
         if refs:
             user_ids = await resolve_senders(client, source, chat_id, refs)
             LOG.info("已从指定消息确认 %d 位个人发言者。", len(user_ids))
+        try:
+            relay = Relay.from_settings(os.environ, chat_id, refs, user_ids)
+        except ScopeError as error:
+            raise SetupError(str(error)) from None
         started = int(datetime.now(timezone.utc).timestamp()) + 1
 
         async def handle(event):
@@ -146,13 +151,19 @@ async def watch(client, events, chat_id, user_ids, refs=()):
                     return
                 sender = await event.get_sender()
                 if sender and sender.id == event.sender_id and not getattr(sender, "bot", False):
-                    LOG.info("指定群友的新消息命中。仅试跑，没有发送。")
+                    if relay:
+                        await relay.deliver(client, source, event, allowed_chat)
+                    else:
+                        LOG.info("指定群友的新消息命中。仅试跑，没有发送。")
             except Exception as error:
                 LOG.warning("检查单条消息失败（%s）。", type(error).__name__)
 
         client.add_event_handler(handle, events.NewMessage(chats=source.input_entity))
         READY.set()
-        LOG.info("已连接 Telegram 并开始试跑；未启用群消息转发。")
+        if relay:
+            LOG.info("已连接 Telegram，飞书正式文字转发已启用：一群一人，仅新消息。")
+        else:
+            LOG.info("已连接 Telegram 并开始试跑；未启用群消息转发。")
         ticket = test_ticket(os.environ.pop("SAVED_TEST_ONCE", ""), datetime.now(timezone.utc).timestamp())
         if ticket:
             await send_one_saved_test(client, ticket)
